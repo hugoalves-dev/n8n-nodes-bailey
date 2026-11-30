@@ -38,6 +38,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 export { useFileAuthState, clearSessionAuthFiles };
 export { sessionDirFromConfig };
 const fs = __importStar(require("fs"));
+const fsPromises = __importStar(require("fs/promises"));
 const path = __importStar(require("path"));
 const baileys_1 = require("@whiskeysockets/baileys");
 // These are the Signal key namespaces written by Baileys rc14 and previous versions.
@@ -56,12 +57,30 @@ function clearSessionAuthFiles(sessionDir) {
     if (files.includes('creds.json')) fs.unlinkSync(path.join(sessionDir, 'creds.json'));
 }
 
+// Baileys persists thousands of keys per history chunk (LID mappings) and per pairing (pre-keys).
+// Every operation is asynchronous so n8n's event loop keeps serving its database pool and HTTP
+// server, and at most this many run at once so the libuv thread pool, which n8n shares for DNS
+// lookups and other file work, stays available.
+const AUTH_STORE_IO_CONCURRENCY = 2;
+
+async function mapWithConcurrency(items, limit, task) {
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) await task(items[next++]);
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
 async function useFileAuthState(sessionDir) {
     let invalidated = false;
-    var _a;
-    if (!fs.existsSync(sessionDir)) {
-        fs.mkdirSync(sessionDir, { recursive: true });
-    }
+    // Writes are applied in call order, so a later value for a key never loses to an earlier one.
+    let writeQueue = Promise.resolve();
+    const enqueueWrite = (work) => {
+        const result = writeQueue.then(work);
+        writeQueue = result.catch(() => undefined);
+        return result;
+    };
+    await fsPromises.mkdir(sessionDir, { recursive: true });
     const credsFile = path.join(sessionDir, 'creds.json');
     const fixKeys = (obj) => {
         if (!obj || typeof obj !== 'object')
@@ -74,64 +93,60 @@ async function useFileAuthState(sessionDir) {
         }
         return result;
     };
-    const readJSON = (filePath) => {
+    const readJSON = async (filePath) => {
         try {
-            if (!fs.existsSync(filePath))
-                return null;
-            const raw = fs.readFileSync(filePath, { encoding: 'utf8' });
+            const raw = await fsPromises.readFile(filePath, { encoding: 'utf8' });
             return JSON.parse(raw, baileys_1.BufferJSON.reviver);
         }
         catch {
             return null;
         }
     };
-    const writeJSON = (filePath, data) => {
-        const dir = path.dirname(filePath);
-        if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-        }
+    // Each write is atomic (temporary file + rename). Writes are queued, so a key never has two
+    // writers sharing its temporary file. Writes queued before invalidate() are dropped.
+    const writeJSON = async (filePath, data) => {
+        if (invalidated) return;
         const tmp = filePath + '.tmp';
-        fs.writeFileSync(tmp, JSON.stringify(data, baileys_1.BufferJSON.replacer, 2), { encoding: 'utf8' });
-        fs.renameSync(tmp, filePath);
+        await fsPromises.writeFile(tmp, JSON.stringify(data, baileys_1.BufferJSON.replacer), { encoding: 'utf8' });
+        await fsPromises.rename(tmp, filePath);
     };
-    const creds = (_a = readJSON(credsFile)) !== null && _a !== void 0 ? _a : (0, baileys_1.initAuthCreds)();
-    const saveCreds = async () => {
-        if (!invalidated) writeJSON(credsFile, creds);
+    const removeFile = async (filePath) => {
+        if (invalidated) return;
+        await fsPromises.unlink(filePath).catch((error) => {
+            if (error.code !== 'ENOENT') throw error;
+        });
     };
+    const creds = (await readJSON(credsFile)) ?? (0, baileys_1.initAuthCreds)();
+    const saveCreds = () => enqueueWrite(() => writeJSON(credsFile, creds));
     const keys = {
         async get(type, ids) {
             const data = {};
-            for (const id of ids) {
-                const filePath = path.join(sessionDir, `${type}-${id}.json`);
-                const value = readJSON(filePath);
+            await mapWithConcurrency(ids, AUTH_STORE_IO_CONCURRENCY, async (id) => {
+                const value = await readJSON(path.join(sessionDir, `${type}-${id}.json`));
                 if (value != null) {
                     data[id] = type === 'app-state-sync-key' ? fixKeys(value) : value;
                 }
-            }
+            });
             return data;
         },
-        async set(data) {
-            if (invalidated) return;
+        set(data) {
+            const entries = [];
             for (const [type, values] of Object.entries(data)) {
-                if (!values)
-                    continue;
+                if (!values) continue;
                 for (const [id, value] of Object.entries(values)) {
-                    const filePath = path.join(sessionDir, `${type}-${id}.json`);
-                    if (value == null) {
-                        if (fs.existsSync(filePath))
-                            fs.unlinkSync(filePath);
-                    }
-                    else {
-                        writeJSON(filePath, value);
-                    }
+                    entries.push([path.join(sessionDir, `${type}-${id}.json`), value]);
                 }
             }
+            return enqueueWrite(() => mapWithConcurrency(entries, AUTH_STORE_IO_CONCURRENCY, ([filePath, value]) => (
+                value == null ? removeFile(filePath) : writeJSON(filePath, value)
+            )));
         },
-        async clear() {
-            if (invalidated) return;
-            for (const file of fs.readdirSync(sessionDir)) {
-                if (authKeyFile.test(file)) fs.unlinkSync(path.join(sessionDir, file));
-            }
+        clear() {
+            return enqueueWrite(async () => {
+                if (invalidated) return;
+                const files = (await fsPromises.readdir(sessionDir)).filter((file) => authKeyFile.test(file));
+                await mapWithConcurrency(files, AUTH_STORE_IO_CONCURRENCY, (file) => removeFile(path.join(sessionDir, file)));
+            });
         },
     };
     return { creds, keys, saveCreds, invalidate: () => { invalidated = true; } };
