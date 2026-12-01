@@ -70,6 +70,8 @@ For migration from the legacy package, preserve and back up its session director
 - The package includes QR pairing, phone-number pairing code, existing sessions, message events, and the action operations represented in the v0.1.2 distribution.
 - Real WhatsApp integration tests require a dedicated, non-production account and a disposable n8n environment. Unit tests do not claim to verify live pairing, volume behavior in Docker, or message delivery.
 - Do not use a production WhatsApp session to validate changes.
+- WhatsApp refuses logins from retired WA Web revisions with `405 Connection Failure`, and the revision bundled with Baileys ages out. Bailey looks up the revision `web.whatsapp.com` currently serves (cached for 6 hours, refreshed after a 405, at most once a minute) and falls back to the last good one, then to the bundled one. If the n8n host cannot reach `web.whatsapp.com`, pin a known-good revision with the `BAILEY_WA_VERSION` environment variable, for example `BAILEY_WA_VERSION=2.3000.1234567890`. The effective version appears in Bailey Auth → Check Status (`waVersion`).
+- After a disconnect, Bailey reconnects on its own with exponential backoff (3 s up to 5 min, with jitter). Actions that run during that wait fail fast with the disconnect code and the next retry time instead of opening a competing connection; actions that find a connection being established wait up to 30 s for it to open. Check Status shows the retry state under `reconnect`.
 
 ## License and attribution
 

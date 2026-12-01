@@ -16,6 +16,7 @@ jest.mock('../../nodes/Bailey/transport/ConnectionPool', () => ({
 	getSessionSubscriptionStatus: (...args: unknown[]) => mockGetSessionSubscriptionStatus(...args as []),
 	listSessionSubscriptionStatuses: () => mockListSessionSubscriptionStatuses(),
 	getLastDisconnect: () => mockGetLastDisconnect(),
+	getReconnectStatus: () => ({ attempt: 0, scheduled: false, nextRetryAt: null, lastInitiator: null, lastAttemptAt: null }),
 	getSessionEnded: () => mockGetSessionEnded(),
 }));
 jest.mock('../../nodes/Bailey/transport/AuthSetupService', () => ({

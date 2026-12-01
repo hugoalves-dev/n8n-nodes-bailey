@@ -148,7 +148,7 @@ class Bailey {
                     returnData.push(result);
                     continue;
                 }
-                sock ??= await (0, ConnectionPool_1.getOrCreateConnection)(credentials);
+                sock ??= await (0, ConnectionPool_1.getReadyConnection)(credentials);
                 switch (resource) {
                     case 'message':
                         result = await message_operations_1.executeMessageOperation.call(this, sock, operation, i);

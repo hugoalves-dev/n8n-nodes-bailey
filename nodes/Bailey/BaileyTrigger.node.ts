@@ -282,10 +282,12 @@ class BaileyTrigger {
                             else if (entry && entry.connectionState.qr) {
                                 connectionUpdateHandler(entry.connectionState);
                             }
-                        }).catch(() => {
+                        }).catch((error) => {
                             done({
                                 status: 'Error',
-                                message: 'Could not initialize the WhatsApp connection. Check the credentials, auth directory permissions, and proxy configuration.',
+                                message: error?.name === 'ReconnectPendingError'
+                                    ? error.message
+                                    : 'Could not initialize the WhatsApp connection. Check the credentials, auth directory permissions, and proxy configuration.',
                             });
                         });
                     });
