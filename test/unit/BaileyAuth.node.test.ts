@@ -1,3 +1,5 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
 const mockGetOrCreateConnection = jest.fn();
 const mockRepairLoggedOutSession = jest.fn();
 const mockGetPoolEntry = jest.fn();
@@ -98,7 +100,7 @@ describe('Bailey Auth node output', () => {
 	});
 
 	it('reports which package version answers the check and which created the connection', async () => {
-		const { version } = require('../../package.json');
+		const { version } = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8'));
 		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' }, packageVersion: '0.5.8' });
 		let { result } = await execute('pairingCode', 'checkStatus');
 		expect(result[0][0]).toMatchObject({ json: { packageVersion: version, connectionPackageVersion: '0.5.8' } });
