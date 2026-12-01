@@ -35,7 +35,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-export { getOrCreateConnection, repairLoggedOutSession };
+export { getOrCreateConnection, getReadyConnection, repairLoggedOutSession };
+export { getReconnectStatus, ReconnectPendingError };
 export { waitForConnectionOpen };
 export { registerExternalSocket };
 export { deregisterSocket };
@@ -52,6 +53,7 @@ const MessageCache_1 = require("./MessageCache");
 const ChatArchiveStore_1 = require("./ChatArchiveStore");
 const ContactNameStore_1 = require("./ContactNameStore");
 const TransportPolicy_1 = require("./TransportPolicy");
+const WaVersion_1 = require("./WaVersion");
 // n8n clears require.cache when a community package is installed or updated at runtime, so
 // already-active triggers keep the previous module copy while new executions load a fresh one.
 // Keep pool state process-wide so every copy sees the same sockets and trigger subscriptions.
@@ -67,10 +69,29 @@ poolState.endedSessions ??= new Map();
 poolState.sessionsAwaitingRepair ??= new Map();
 poolState.lastDisconnects ??= new Map();
 poolState.reconnectAttempts ??= new Map();
-const { pool, pendingConnections, reconnectTimers, sessionSubscriptions, endedSessions, lastDisconnects, reconnectAttempts, sessionsAwaitingRepair } = poolState;
+poolState.reconnectInfo ??= new Map();
+poolState.socketGenerations ??= new Map();
+const { pool, pendingConnections, reconnectTimers, sessionSubscriptions, endedSessions, lastDisconnects, reconnectAttempts, sessionsAwaitingRepair, reconnectInfo, socketGenerations } = poolState;
 const DEFAULT_IDLE_TIMEOUT_MS = 30000;
 const RECONNECT_BASE_DELAY_MS = 3000;
 const RECONNECT_MAX_DELAY_MS = 5 * 60 * 1000;
+// Spread retries of several sessions/processes; only ever shortens the delay, never past the cap.
+const RECONNECT_JITTER_RATIO = 0.2;
+const READY_TIMEOUT_MS = 30000;
+const VERSION_REJECTED = 405;
+
+// An operation arrived while the session waits for its scheduled reconnect. Connecting now would
+// skip the backoff and, on a failing handshake, hammer WhatsApp at the caller's cadence.
+class ReconnectPendingError extends Error {
+    constructor(details) {
+        const code = details.statusCode ?? 'unknown';
+        const hint = details.statusCode === VERSION_REJECTED ? ' WhatsApp refused the login (405); this usually means the WhatsApp Web version is outdated.' : '';
+        super(`[Bailey] WhatsApp is disconnected (code ${code}) and will reconnect automatically at ${details.nextRetryAt}.${hint} Try again after that.`);
+        this.name = 'ReconnectPendingError';
+        this.statusCode = details.statusCode ?? null;
+        this.nextRetryAt = details.nextRetryAt;
+    }
+}
 
 class SessionLoggedOutError extends Error {
     constructor(sessionId, details) {
@@ -104,6 +125,19 @@ function getSessionEnded(sessionId) {
     return ended ? { ...ended.details } : null;
 }
 const AUTHENTICATION_TIMEOUT_MS = 5 * 60 * 1000;
+function hasSubscriptions(sessionId) {
+    return (sessionSubscriptions.get(sessionId)?.size ?? 0) > 0;
+}
+function getReconnectStatus(sessionId) {
+    const info = reconnectInfo.get(sessionId);
+    return {
+        attempt: reconnectAttempts.get(sessionId) ?? 0,
+        scheduled: reconnectTimers.has(sessionId),
+        nextRetryAt: reconnectTimers.has(sessionId) ? info?.nextRetryAt ?? null : null,
+        lastInitiator: info?.lastInitiator ?? null,
+        lastAttemptAt: info?.lastAttemptAt ?? null,
+    };
+}
 
 function getSessionSubscriptionStatus(sessionId) {
     const subscriptions = sessionSubscriptions.get(sessionId);
@@ -184,22 +218,17 @@ function repairLoggedOutSession(credentials) {
     return getOrCreateConnection(credentials, true, true);
 }
 
-async function getOrCreateConnection(credentials, keepAlive = false, allowRepair = false) {
+async function getOrCreateConnection(credentials, keepAlive = false, allowRepair = false, { initiator } = {}) {
     const { sessionId, messageCacheSize, idleTimeoutSeconds } = credentials;
     if (sessionsAwaitingRepair.has(sessionId) && !allowRepair) {
         throw new Error('[Bailey] Complete re-pairing in Bailey Auth before activating the workflow.');
-    }
-    const scheduledReconnect = reconnectTimers.get(sessionId);
-    if (scheduledReconnect) {
-        clearTimeout(scheduledReconnect);
-        reconnectTimers.delete(sessionId);
     }
     const existing = pool.get(sessionId);
     if (existing) {
         acknowledgeStatusStanzas(existing.socket);
         if (existing.idleTimer)
             clearTimeout(existing.idleTimer);
-        existing.keepAlive = existing.keepAlive || keepAlive;
+        existing.keepAlive = existing.keepAlive || keepAlive || hasSubscriptions(sessionId);
         existing.idleTimer = existing.authRegistered && !existing.keepAlive
             ? scheduleIdle(sessionId, (0, TransportPolicy_1.getIdleTimeoutMs)(idleTimeoutSeconds))
             : null;
@@ -208,6 +237,17 @@ async function getOrCreateConnection(credentials, keepAlive = false, allowRepair
     }
     const pending = pendingConnections.get(sessionId);
     if (pending) return pending;
+    const scheduledReconnect = reconnectTimers.get(sessionId);
+    if (scheduledReconnect) {
+        // Operations respect the backoff. Trigger activation and pairing are deliberate and
+        // connect now; the attempt counter is kept, so a failure still backs off further.
+        if (!keepAlive && !allowRepair) {
+            throw new ReconnectPendingError({ statusCode: lastDisconnects.get(sessionId)?.statusCode, nextRetryAt: reconnectInfo.get(sessionId)?.nextRetryAt ?? null });
+        }
+        clearTimeout(scheduledReconnect);
+        reconnectTimers.delete(sessionId);
+    }
+    reconnectInfo.set(sessionId, { ...reconnectInfo.get(sessionId), lastInitiator: initiator ?? (keepAlive ? 'keepAlive' : 'operation'), lastAttemptAt: new Date().toISOString(), nextRetryAt: null });
     const connection = createConnection(credentials, (0, TransportPolicy_1.getIdleTimeoutMs)(idleTimeoutSeconds), messageCacheSize !== null && messageCacheSize !== void 0 ? messageCacheSize : 1000, keepAlive);
     pendingConnections.set(sessionId, connection);
     try {
@@ -216,6 +256,17 @@ async function getOrCreateConnection(credentials, keepAlive = false, allowRepair
     finally {
         pendingConnections.delete(sessionId);
     }
+}
+// Operations need an authenticated, open socket. Wait (bounded) for the one being established
+// instead of sending queries into a handshake, and never start a competing connection.
+async function getReadyConnection(credentials, timeoutMs = READY_TIMEOUT_MS) {
+    const socket = await getOrCreateConnection(credentials);
+    const entry = pool.get(credentials.sessionId);
+    if (entry?.socket === socket && entry.connectionState?.connection !== 'open' && !entry.authRegistered) {
+        throw new Error('[Bailey] This WhatsApp session is not paired yet. Run Start Pairing in Bailey Auth first.');
+    }
+    await waitForConnectionOpen(credentials.sessionId, socket, timeoutMs);
+    return socket;
 }
 function acknowledgeStatusStanzas(sock) {
     // rc14 exposes sendMessageAck, but its ordered offline processor is private.
@@ -233,6 +284,8 @@ function acknowledgeStatusStanzas(sock) {
 
 async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive = false) {
     const { sessionId, authDataPath, syncFullHistory, markOnlineOnConnect, browserName, proxyUrl } = credentials;
+    // A socket created by an operation must not idle out from under active triggers.
+    keepAlive = keepAlive || hasSubscriptions(sessionId);
     const sessionDir = (0, AuthStateStore_1.sessionDirFromConfig)(authDataPath !== null && authDataPath !== void 0 ? authDataPath : '~/.n8n/baileys', sessionId);
     const { creds, keys, saveCreds, invalidate } = await (0, AuthStateStore_1.useFileAuthState)(sessionDir);
     // WhatsApp revoked these credentials. Connecting again only earns another 401 and, when a
@@ -251,7 +304,11 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
     void contactNameStore.load().catch((error) => {
         console.error('[Bailey] Could not load saved contact names:', error);
     });
+    const waVersion = await (0, WaVersion_1.resolveWaVersion)();
+    const generation = (socketGenerations.get(sessionId) ?? 0) + 1;
+    socketGenerations.set(sessionId, generation);
     const socketConfig = {
+        ...(waVersion.version ? { version: waVersion.version } : {}),
         auth: {
             creds,
             keys: (0, baileys_1.makeCacheableSignalKeyStore)(keys, undefined),
@@ -336,6 +393,7 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
         const { connection, lastDisconnect } = update;
         if (connection === 'open') {
             reconnectAttempts.delete(sessionId);
+            console.info(`[Bailey] WhatsApp connection open (WA ${formatVersion(waVersion)}, socket #${generation}).`);
             // Baileys v7 can leave registered=false after QR pairing even when
             // CB:success confirms the login. QR/isNewLogin alone is insufficient.
             if (!creds.registered) {
@@ -368,30 +426,12 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
                 && !currentEntry.authenticationTimedOut
                 && (!awaitingRepair || pairingRestart);
             const disconnect = describeDisconnect(lastDisconnect);
-            lastDisconnects.set(sessionId, { ...disconnect, loggedOut: statusCode === baileys_1.DisconnectReason.loggedOut });
+            lastDisconnects.set(sessionId, { ...disconnect, loggedOut: statusCode === baileys_1.DisconnectReason.loggedOut, waVersion: formatVersion(waVersion), waVersionSource: waVersion.source, socketGeneration: generation, opened: !!currentEntry.connectionOpenedAt });
+            // A login refused with 405 is how WhatsApp retires old WA Web revisions: look it up again.
+            if (statusCode === VERSION_REJECTED && !currentEntry.connectionOpenedAt) (0, WaVersion_1.invalidateWaVersion)();
             if (shouldReconnect) {
                 pool.delete(sessionId);
-                const previousTimer = reconnectTimers.get(sessionId);
-                if (previousTimer) clearTimeout(previousTimer);
-                // Closes without an open in between back off exponentially; an open resets it.
-                const attempt = reconnectAttempts.get(sessionId) ?? 0;
-                reconnectAttempts.set(sessionId, attempt + 1);
-                const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** attempt, RECONNECT_MAX_DELAY_MS);
-                const t = setTimeout(() => {
-                    reconnectTimers.delete(sessionId);
-                    if (pool.has(sessionId)) return;
-                    const hadSubscriptions = sessionSubscriptions.has(sessionId);
-                    getOrCreateConnection(credentials, currentEntry.keepAlive, awaitingRepair).then((socket) => {
-                        // The last trigger may have been deactivated while auth state was loading.
-                        if (!awaitingRepair && hadSubscriptions && !sessionSubscriptions.has(sessionId) && pool.get(sessionId)?.socket === socket) {
-                            deregisterSocket(sessionId);
-                            socket.end(undefined);
-                        }
-                    }).catch(() => {
-                    });
-                }, delay);
-                reconnectTimers.set(sessionId, t);
-                (_c = t.unref) === null || _c === void 0 ? void 0 : _c.call(t);
+                scheduleReconnect(credentials, currentEntry.keepAlive, awaitingRepair);
             }
             else {
                 pool.delete(sessionId);
@@ -426,10 +466,51 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
         authenticationTimedOut: false,
         pairingState: { requested: false },
         keepAlive,
+        socketGeneration: generation,
+        waVersion: formatVersion(waVersion),
     };
     pool.set(sessionId, entry);
     if (!sessionsAwaitingRepair.has(sessionId)) bindSessionSubscriptions(sessionId, sock);
     return sock;
+}
+function formatVersion(waVersion) {
+    return waVersion?.version ? `${waVersion.version.join('.')} (${waVersion.source})` : 'default';
+}
+// The single retry path per session. Closes without an open in between back off exponentially
+// (an open resets the counter); a creation that fails before any socket exists schedules the next
+// attempt too, so the chain never silently stops.
+function scheduleReconnect(credentials, keepAlive, awaitingRepair) {
+    const { sessionId } = credentials;
+    const previousTimer = reconnectTimers.get(sessionId);
+    if (previousTimer) clearTimeout(previousTimer);
+    const attempt = reconnectAttempts.get(sessionId) ?? 0;
+    reconnectAttempts.set(sessionId, attempt + 1);
+    const ceiling = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** attempt, RECONNECT_MAX_DELAY_MS);
+    const delay = Math.round(ceiling * (1 - RECONNECT_JITTER_RATIO * Math.random()));
+    const nextRetryAt = new Date(Date.now() + delay).toISOString();
+    reconnectInfo.set(sessionId, { ...reconnectInfo.get(sessionId), nextRetryAt });
+    const code = lastDisconnects.get(sessionId)?.statusCode ?? 'unknown';
+    console.warn(`[Bailey] WhatsApp disconnected (code ${code}); reconnect attempt ${attempt + 1} in ${Math.round(delay / 1000)}s.`);
+    const t = setTimeout(() => {
+        reconnectTimers.delete(sessionId);
+        if (pool.has(sessionId) || pendingConnections.has(sessionId)) return;
+        const hadSubscriptions = sessionSubscriptions.has(sessionId);
+        getOrCreateConnection(credentials, keepAlive, awaitingRepair, { initiator: 'timer' }).then((socket) => {
+            // The last trigger may have been deactivated while auth state was loading.
+            if (!awaitingRepair && hadSubscriptions && !sessionSubscriptions.has(sessionId) && pool.get(sessionId)?.socket === socket) {
+                deregisterSocket(sessionId);
+                socket.end(undefined);
+            }
+        }).catch((error) => {
+            if (error instanceof SessionLoggedOutError || pool.has(sessionId) || pendingConnections.has(sessionId) || reconnectTimers.has(sessionId)) return;
+            if (hadSubscriptions && !sessionSubscriptions.has(sessionId)) return;
+            if (awaitingRepair && !sessionsAwaitingRepair.has(sessionId)) return;
+            console.error(`[Bailey] Could not start the WhatsApp reconnect: ${error instanceof Error ? error.message : 'unknown error'}`);
+            scheduleReconnect(credentials, keepAlive, awaitingRepair);
+        });
+    }, delay);
+    reconnectTimers.set(sessionId, t);
+    t.unref?.();
 }
 function scheduleIdle(sessionId, timeoutMs) {
     if (timeoutMs === undefined) return null;
@@ -525,7 +606,8 @@ async function waitForConnectionOpen(sessionId, socket, timeoutMs = 60000) {
                 finish();
             } else if (update.connection === 'close') {
                 const statusCode = update.lastDisconnect?.error?.output?.statusCode;
-                finish(new Error('WhatsApp connection closed before opening (code ' + (statusCode ?? 'unknown') + ').'));
+                const hint = statusCode === VERSION_REJECTED ? ' WhatsApp refused the login; this usually means the WhatsApp Web version is outdated. Bailey looks up the current version on the next attempt.' : '';
+                finish(new Error('WhatsApp connection closed before opening (code ' + (statusCode ?? 'unknown') + ').' + hint));
             }
         };
         const timer = setTimeout(() => {

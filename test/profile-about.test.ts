@@ -127,6 +127,12 @@ it.each([
 it('reports transport failures without exposing socket error details', async () => {
     socket.query.mockRejectedValue(new Error('private session detail'));
     await expect(execute('clearAbout')).rejects.toThrow('Check the linked session');
+    await expect(execute('clearAbout')).rejects.not.toThrow('private session detail');
+});
+
+it('keeps the Baileys status code and reason of a transport failure as diagnostics', async () => {
+    socket.query.mockRejectedValue(Object.assign(new Error('Connection Closed'), { output: { statusCode: 428 } }));
+    await expect(execute('clearAbout')).rejects.toThrow('connection failed (code 428: Connection Closed)');
 });
 
 it('reads only the linked account and decodes emoji and expiry', async () => {

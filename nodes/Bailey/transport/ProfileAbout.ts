@@ -60,6 +60,15 @@ export function buildAboutInput(text: unknown, emoji: unknown, duration: unknown
     };
 }
 
+// Only Baileys' (Boom) status code and its short fixed reason, e.g. "Connection Closed": never JIDs or stanzas.
+function describeFailure(error: unknown): string {
+    const statusCode = (error as { output?: { statusCode?: unknown } })?.output?.statusCode;
+    if (typeof statusCode !== 'number') return '';
+    const message = error instanceof Error ? error.message : '';
+    const safeMessage = /^[A-Za-z .]{1,40}$/.test(message) ? `: ${message}` : '';
+    return ` (code ${statusCode}${safeMessage})`;
+}
+
 async function writeAbout(sock: Pick<WASocket, 'query'>, input: AboutInput): Promise<void> {
     // The proposed upstream API also writes the legacy status. About operations use only MEX.
     // https://github.com/WhiskeySockets/Baileys/pull/2798
@@ -74,8 +83,8 @@ async function writeAbout(sock: Pick<WASocket, 'query'>, input: AboutInput): Pro
                 content: Buffer.from(JSON.stringify({ variables: { input } }), 'utf8'),
             }],
         });
-    } catch {
-        throw new Error('WhatsApp rejected the About request or the connection failed. Check the linked session and try again.');
+    } catch (error) {
+        throw new Error(`WhatsApp rejected the About request or the connection failed${describeFailure(error)}. Check the linked session and try again.`, { cause: error });
     }
     if (reply?.attrs.type === 'error' || (reply && getBinaryNodeChild(reply, 'error'))) {
         throw new Error('WhatsApp rejected the About request. Check the note and duration.');
@@ -133,8 +142,8 @@ export async function getAbout(sock: Pick<WASocket, 'user' | 'executeUSyncQuery'
     let result: Awaited<ReturnType<WASocket['executeUSyncQuery']>>;
     try {
         result = await sock.executeUSyncQuery(query);
-    } catch {
-        throw new Error('WhatsApp could not read About. Check the linked session and whether it supports About.');
+    } catch (error) {
+        throw new Error(`WhatsApp could not read About${describeFailure(error)}. Check the linked session and whether it supports About.`, { cause: error });
     }
     const ownJids = new Set([jid, jidNormalizedUser(sock.user?.lid)].filter(Boolean));
     const status = result?.list.find(entry => ownJids.has(jidNormalizedUser(entry.id)))?.text_status as BinaryNode | undefined;
