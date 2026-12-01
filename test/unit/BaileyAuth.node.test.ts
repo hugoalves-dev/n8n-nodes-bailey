@@ -97,6 +97,19 @@ describe('Bailey Auth node output', () => {
 		expect(mockGetOrCreateConnection).not.toHaveBeenCalled();
 	});
 
+	it('reports which package version answers the check and which created the connection', async () => {
+		const { version } = require('../../package.json');
+		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' }, packageVersion: '0.5.8' });
+		let { result } = await execute('pairingCode', 'checkStatus');
+		expect(result[0][0]).toMatchObject({ json: { packageVersion: version, connectionPackageVersion: '0.5.8' } });
+		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' } });
+		({ result } = await execute('pairingCode', 'checkStatus'));
+		expect(result[0][0]).toMatchObject({ json: { connectionPackageVersion: 'before 0.5.8' } });
+		mockGetPoolEntry.mockReturnValue(undefined);
+		({ result } = await execute('pairingCode', 'checkStatus'));
+		expect(result[0][0]).toMatchObject({ json: { connectionPackageVersion: null } });
+	});
+
 	it('reports listener binding separately from authentication and connection', async () => {
 		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' } });
 		mockGetSessionSubscriptionStatus.mockReturnValueOnce({ registered: 1, bound: 0 });

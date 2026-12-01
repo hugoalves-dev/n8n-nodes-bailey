@@ -54,6 +54,7 @@ const ChatArchiveStore_1 = require("./ChatArchiveStore");
 const ContactNameStore_1 = require("./ContactNameStore");
 const TransportPolicy_1 = require("./TransportPolicy");
 const WaVersion_1 = require("./WaVersion");
+const PackageInfo_1 = require("./PackageInfo");
 // n8n clears require.cache when a community package is installed or updated at runtime, so
 // already-active triggers keep the previous module copy while new executions load a fresh one.
 // Keep pool state process-wide so every copy sees the same sockets and trigger subscriptions.
@@ -495,6 +496,7 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
         socketGeneration: generation,
         waVersion: formatVersion(waVersion),
         owner: MODULE_COPY,
+        packageVersion: PackageInfo_1.packageVersion,
         credentials,
     };
     pool.set(sessionId, entry);

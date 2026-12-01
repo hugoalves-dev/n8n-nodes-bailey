@@ -1,6 +1,7 @@
 import type { IExecuteFunctions, INodeExecutionData, INodeType, INodeTypeDescription } from 'n8n-workflow';
 import { NodeConnectionTypes } from 'n8n-workflow';
 import * as QRCode from 'qrcode';
+import { packageVersion } from './transport/PackageInfo';
 import { getLastDisconnect, getOrCreateConnection, getPoolEntry, getReconnectStatus, getSessionEnded, getSessionSubscriptionStatus, listSessionSubscriptionStatuses, repairLoggedOutSession } from './transport/ConnectionPool';
 import { waitForAuthPrompt } from './transport/AuthSetupService';
 import { normalizePhoneNumber } from './transport/TransportPolicy';
@@ -57,7 +58,7 @@ class BaileyAuth implements INodeType {
 			const sessionEnded = getSessionEnded(sessionId);
 			const lastDisconnect = getLastDisconnect(sessionId);
 			const authStatus = authenticated ? 'authenticated' : sessionEnded ? 'loggedOut' : 'pending';
-			return [[{ json: { sessionId, authenticated, authStatus, connection, triggerSubscriptions, otherSessionSubscriptions, sessionEnded, lastDisconnect, connectionOpenedAt: entry?.connectionOpenedAt ?? null, lastInboundMessageAt: entry?.lastInboundMessageAt ?? null, reconnect: getReconnectStatus(sessionId), socketGeneration: entry?.socketGeneration ?? null, waVersion: entry?.waVersion ?? null } }]];
+			return [[{ json: { sessionId, authenticated, authStatus, connection, triggerSubscriptions, otherSessionSubscriptions, sessionEnded, lastDisconnect, connectionOpenedAt: entry?.connectionOpenedAt ?? null, lastInboundMessageAt: entry?.lastInboundMessageAt ?? null, reconnect: getReconnectStatus(sessionId), socketGeneration: entry?.socketGeneration ?? null, waVersion: entry?.waVersion ?? null, packageVersion, connectionPackageVersion: entry ? entry.packageVersion ?? 'before 0.5.8' : null } }]];
 		}
 
 		const returnOnPrompt = operation === 'startPairing' || operation === 'repairLoggedOutSession';
