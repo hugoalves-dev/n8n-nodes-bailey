@@ -1,3 +1,5 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
 const mockGetOrCreateConnection = jest.fn();
 const mockRepairLoggedOutSession = jest.fn();
 const mockGetPoolEntry = jest.fn();
@@ -95,6 +97,19 @@ describe('Bailey Auth node output', () => {
 		const { result } = await execute('pairingCode', 'checkStatus');
 		expect(result[0][0]).toMatchObject({ json: { authenticated: true, authStatus: 'authenticated', connection: 'open' } });
 		expect(mockGetOrCreateConnection).not.toHaveBeenCalled();
+	});
+
+	it('reports which package version answers the check and which created the connection', async () => {
+		const { version } = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8'));
+		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' }, packageVersion: '0.5.8' });
+		let { result } = await execute('pairingCode', 'checkStatus');
+		expect(result[0][0]).toMatchObject({ json: { packageVersion: version, connectionPackageVersion: '0.5.8' } });
+		mockGetPoolEntry.mockReturnValue({ authRegistered: true, connectionState: { connection: 'open' } });
+		({ result } = await execute('pairingCode', 'checkStatus'));
+		expect(result[0][0]).toMatchObject({ json: { connectionPackageVersion: 'before 0.5.8' } });
+		mockGetPoolEntry.mockReturnValue(undefined);
+		({ result } = await execute('pairingCode', 'checkStatus'));
+		expect(result[0][0]).toMatchObject({ json: { connectionPackageVersion: null } });
 	});
 
 	it('reports listener binding separately from authentication and connection', async () => {
