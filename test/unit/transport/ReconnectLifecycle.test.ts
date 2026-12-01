@@ -175,3 +175,21 @@ it('keeps escalating the backoff when a trigger activation connects during coold
 	await jest.advanceTimersByTimeAsync(1);
 	expect(sockets.length).toBe(count + 1);
 });
+
+it('takes over a reconnect timer scheduled by a pre-upgrade module copy', async () => {
+	// Before 0.5.4 the timer reconnected with the bundled WA version, so a 405 loop it owns never
+	// recovers. An unmarked timer in the shared pool state must not block the upgraded code.
+	const state = (globalThis as Record<symbol, { reconnectTimers: Map<string, unknown> }>)[
+		Symbol.for('@hugoalves-dev/n8n-nodes-bailey/connection-pool/v1')
+	];
+	const legacyCallback = jest.fn();
+	state.reconnectTimers.set(credentials.sessionId, setTimeout(legacyCallback, 300000));
+	const count = sockets.length;
+	const ready = getReadyConnection(credentials as never, 10000);
+	await jest.advanceTimersByTimeAsync(0);
+	expect(sockets.length).toBe(count + 1);
+	open(latest());
+	await expect(ready).resolves.toBe(latest());
+	await jest.advanceTimersByTimeAsync(300000);
+	expect(legacyCallback).not.toHaveBeenCalled();
+});
