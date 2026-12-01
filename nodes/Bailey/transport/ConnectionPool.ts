@@ -72,6 +72,25 @@ poolState.reconnectAttempts ??= new Map();
 poolState.reconnectInfo ??= new Map();
 poolState.socketGenerations ??= new Map();
 const { pool, pendingConnections, reconnectTimers, sessionSubscriptions, endedSessions, lastDisconnects, reconnectAttempts, sessionsAwaitingRepair, reconnectInfo, socketGenerations } = poolState;
+// Each loaded copy of this module. The newest one owns the lifecycle: after a runtime package update,
+// sockets and reconnects started by an older copy move to the current code without restarting n8n.
+const MODULE_COPY = {};
+poolState.latest = { copy: MODULE_COPY, getOrCreateConnection };
+const isLatestCopy = () => poolState.latest?.copy === MODULE_COPY;
+function ownedByOlderCopy(entry) {
+    return entry.owner !== MODULE_COPY && isLatestCopy();
+}
+function canTakeOver(sessionId, entry) {
+    return ownedByOlderCopy(entry) && entry.connectionState?.connection !== 'open' && !sessionsAwaitingRepair.has(sessionId);
+}
+function releaseForTakeover(sessionId, entry) {
+    deregisterSocket(sessionId);
+    try {
+        entry.socket.end(undefined);
+    } catch {
+        // The old socket may already be closed.
+    }
+}
 const DEFAULT_IDLE_TIMEOUT_MS = 30000;
 const RECONNECT_BASE_DELAY_MS = 3000;
 const RECONNECT_MAX_DELAY_MS = 5 * 60 * 1000;
@@ -226,7 +245,11 @@ async function getOrCreateConnection(credentials, keepAlive = false, allowRepair
     if (sessionsAwaitingRepair.has(sessionId) && !allowRepair) {
         throw new Error('[Bailey] Complete re-pairing in Bailey Auth before activating the workflow.');
     }
-    const existing = pool.get(sessionId);
+    let existing = pool.get(sessionId);
+    if (existing && canTakeOver(sessionId, existing)) {
+        releaseForTakeover(sessionId, existing);
+        existing = undefined;
+    }
     if (existing) {
         acknowledgeStatusStanzas(existing.socket);
         if (existing.idleTimer)
@@ -471,6 +494,8 @@ async function createConnection(credentials, idleTimeoutMs, cacheSize, keepAlive
         keepAlive,
         socketGeneration: generation,
         waVersion: formatVersion(waVersion),
+        owner: MODULE_COPY,
+        credentials,
     };
     pool.set(sessionId, entry);
     if (!sessionsAwaitingRepair.has(sessionId)) bindSessionSubscriptions(sessionId, sock);
@@ -498,7 +523,8 @@ function scheduleReconnect(credentials, keepAlive, awaitingRepair) {
         reconnectTimers.delete(sessionId);
         if (pool.has(sessionId) || pendingConnections.has(sessionId)) return;
         const hadSubscriptions = sessionSubscriptions.has(sessionId);
-        getOrCreateConnection(credentials, keepAlive, awaitingRepair, { initiator: 'timer' }).then((socket) => {
+        const connect = poolState.latest?.getOrCreateConnection ?? getOrCreateConnection;
+        connect(credentials, keepAlive, awaitingRepair, { initiator: 'timer' }).then((socket) => {
             // The last trigger may have been deactivated while auth state was loading.
             if (!awaitingRepair && hadSubscriptions && !sessionSubscriptions.has(sessionId) && pool.get(sessionId)?.socket === socket) {
                 deregisterSocket(sessionId);
@@ -632,4 +658,17 @@ async function waitForConnectionOpen(sessionId, socket, timeoutMs = 60000) {
 }
 function getPoolEntry(sessionId) {
     return pool.get(sessionId);
+}
+// A freshly loaded copy takes over sessions an older copy left disconnected, so a package update
+// recovers them without waiting for the next action. Entries from before 0.5.7 carry no credentials;
+// the next action or trigger activation takes those over instead.
+for (const [sessionId, entry] of pool) {
+    if (!entry.credentials || !canTakeOver(sessionId, entry)) continue;
+    setTimeout(() => {
+        const current = pool.get(sessionId);
+        if (current !== entry || !canTakeOver(sessionId, entry)) return;
+        getOrCreateConnection(entry.credentials, entry.keepAlive).catch((error) => {
+            console.error(`[Bailey] Could not move the WhatsApp session to the updated package: ${error instanceof Error ? error.message : 'unknown error'}`);
+        });
+    }, 0).unref?.();
 }

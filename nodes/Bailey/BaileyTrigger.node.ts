@@ -45,6 +45,7 @@ const MessageCache_1 = require("./transport/MessageCache");
 const ConnectionPool_1 = require("./transport/ConnectionPool");
 const PairingCoordinator_1 = require("./transport/PairingCoordinator");
 const TransportPolicy_1 = require("./transport/TransportPolicy");
+const CREDENTIAL_WATCH_INTERVAL_MS = 60000;
 const RecoveryStore_1 = require("./transport/RecoveryStore");
 const ALL_EVENTS = [
     { name: 'Message Received', value: 'messages.upsert', description: 'New or appended messages' },
@@ -487,7 +488,27 @@ class BaileyTrigger {
                 });
             });
         };
+        // n8n does not re-run an active trigger when its credential changes, so re-pairing under a new
+        // session ID used to leave triggers on the old session until the workflow was republished.
+        // Reporting the change makes n8n re-activate the trigger with the current credential.
+        let credentialWatch = null;
+        if (this.getMode() === 'trigger') {
+            credentialWatch = setInterval(() => {
+                Promise.resolve().then(() => this.getCredentials('baileyApi')).then((current) => {
+                    if (!credentialWatch) return;
+                    if (current?.sessionId === credentials.sessionId && (current?.authDataPath ?? null) === (credentials.authDataPath ?? null)) return;
+                    clearInterval(credentialWatch);
+                    credentialWatch = null;
+                    this.emitError(new Error(`[Bailey] The credential now uses WhatsApp session "${current?.sessionId ?? 'unknown'}" instead of "${sessionId}"; re-activating the trigger.`));
+                }).catch(() => {
+                    // Transient read failure: keep watching.
+                });
+            }, CREDENTIAL_WATCH_INTERVAL_MS);
+            credentialWatch.unref?.();
+        }
         const closeFunction = async () => {
+            if (credentialWatch) clearInterval(credentialWatch);
+            credentialWatch = null;
             archiveReplayActive = false;
             recoveryActive = false;
             release();
