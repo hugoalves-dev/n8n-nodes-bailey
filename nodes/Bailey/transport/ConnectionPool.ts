@@ -79,6 +79,9 @@ const RECONNECT_MAX_DELAY_MS = 5 * 60 * 1000;
 const RECONNECT_JITTER_RATIO = 0.2;
 const READY_TIMEOUT_MS = 30000;
 const VERSION_REJECTED = 405;
+// Marks timers scheduled by this lifecycle. Pool state outlives module reloads, so a timer without it
+// belongs to a pre-0.5.4 copy that reconnects with the bundled WA version and never clears a 405.
+const OWNED_TIMER = Symbol.for('@hugoalves-dev/n8n-nodes-bailey/reconnect-timer/v2');
 
 // An operation arrived while the session waits for its scheduled reconnect. Connecting now would
 // skip the backoff and, on a failing handshake, hammer WhatsApp at the caller's cadence.
@@ -241,7 +244,7 @@ async function getOrCreateConnection(credentials, keepAlive = false, allowRepair
     if (scheduledReconnect) {
         // Operations respect the backoff. Trigger activation and pairing are deliberate and
         // connect now; the attempt counter is kept, so a failure still backs off further.
-        if (!keepAlive && !allowRepair) {
+        if (!keepAlive && !allowRepair && scheduledReconnect[OWNED_TIMER]) {
             throw new ReconnectPendingError({ statusCode: lastDisconnects.get(sessionId)?.statusCode, nextRetryAt: reconnectInfo.get(sessionId)?.nextRetryAt ?? null });
         }
         clearTimeout(scheduledReconnect);
@@ -509,6 +512,7 @@ function scheduleReconnect(credentials, keepAlive, awaitingRepair) {
             scheduleReconnect(credentials, keepAlive, awaitingRepair);
         });
     }, delay);
+    t[OWNED_TIMER] = true;
     reconnectTimers.set(sessionId, t);
     t.unref?.();
 }
