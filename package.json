@@ -54,7 +54,7 @@
     "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
-    "@n8n/node-cli": "0.55.6",
+    "@n8n/node-cli": "1.7.4",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.15.3",
     "@types/proper-lockfile": "^4.1.4",
